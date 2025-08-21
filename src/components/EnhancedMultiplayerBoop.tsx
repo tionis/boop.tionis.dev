@@ -79,6 +79,8 @@ function checkThreeInLine(board: any[][], row: number, col: number, owner: strin
 }
 
 function checkWinCondition(board: any[][], pieces: any[], playerId: string): boolean {
+  console.log('🏆 Checking win condition for player', playerId);
+  
   // Check for 3 cats in a row
   for (let row = 0; row < 6; row++) {
     for (let col = 0; col < 6; col++) {
@@ -86,9 +88,16 @@ function checkWinCondition(board: any[][], pieces: any[], playerId: string): boo
       if (cell?.playerId === playerId && cell?.type === 'cat') {
         const line = checkThreeInLine(board, row, col, cell.owner);
         if (line) {
+          console.log('Found 3-in-a-line at:', line);
           // Check if all pieces in line are cats
-          const allCats = line.every(([r, c]) => board[r][c]?.type === 'cat');
-          if (allCats) return true;
+          const piecesInLine = line.map(([r, c]) => board[r][c]);
+          const allCats = piecesInLine.every(piece => piece?.type === 'cat' && piece?.playerId === playerId);
+          console.log('Pieces in line:', piecesInLine.map(p => p ? `${p.type} (${p.playerId})` : 'null'));
+          console.log('All cats of same player?', allCats);
+          if (allCats) {
+            console.log('🎉 WIN: 3 cats in a row!');
+            return true;
+          }
         }
       }
     }
@@ -97,8 +106,13 @@ function checkWinCondition(board: any[][], pieces: any[], playerId: string): boo
   // Check for 8 cats on board
   const playerPiecesOnBoard = pieces.filter(p => p.playerId === playerId && !p.inPool);
   const catsOnBoard = playerPiecesOnBoard.filter(p => p.type === 'cat');
-  if (catsOnBoard.length === 8) return true;
+  console.log(`Player ${playerId} has ${catsOnBoard.length} cats on board`);
+  if (catsOnBoard.length === 8) {
+    console.log('🎉 WIN: 8 cats on board!');
+    return true;
+  }
   
+  console.log('No win condition met');
   return false;
 }
 
@@ -370,9 +384,33 @@ export default function EnhancedMultiplayerBoop() {
       const initialGraduationLine = checkThreeInLine(currentBoard, sourceRow, sourceCol, currentPlayer.color);
       if (initialGraduationLine) {
         console.log('Initial graduation detected');
+        
+        // First check if this would be a win condition (3 cats in a row)
+        const piecesInLine = initialGraduationLine.map(([row, col]) => currentBoard[row][col])
+          .filter(piece => piece && piece.playerId === currentPlayer.id);
+        const catsInLine = piecesInLine.filter(p => p?.type === 'cat');
+        
+        if (piecesInLine.length === 3 && catsInLine.length === 3) {
+          console.log('🏆 WIN CONDITION: 3 cats in a row detected immediately!');
+          // Add a win step instead of graduation
+          if (gameId) {
+            animationSteps.push({
+              type: 'win' as any,
+              pieces: [],
+              transactions: [db.tx.games[gameId].update({
+                status: 'finished',
+                winner: currentPlayer.id,
+                updatedAt: Date.now(),
+              })]
+            });
+          }
+          return animationSteps;
+        }
+        
         const graduationTransactions = handleGraduationInCalculation(initialGraduationLine, currentBoard, currentPlayer);
         const graduatedPieces = initialGraduationLine.map(([gRow, gCol]) => {
           const piece = currentBoard[gRow][gCol];
+          // Remove pieces from board - they graduate and go to pool
           currentBoard[gRow][gCol] = null;
           return {id: piece?.id || '', fromRow: gRow, fromCol: gCol};
         }).filter(p => p.id);
@@ -448,6 +486,7 @@ export default function EnhancedMultiplayerBoop() {
                     const graduationTransactions = handleGraduationInCalculation(graduationLine, currentBoard, pieceOwner);
                     const graduatedPieces = graduationLine.map(([gRow, gCol]) => {
                       const piece = currentBoard[gRow][gCol];
+                      // Remove pieces from board - they graduate and go to pool
                       currentBoard[gRow][gCol] = null;
                       return {id: piece?.id || '', fromRow: gRow, fromCol: gCol};
                     }).filter(p => p.id);
@@ -564,11 +603,48 @@ export default function EnhancedMultiplayerBoop() {
         
         // Execute graduation transactions
         if (step.transactions.length > 0) {
+          console.log('🔄 Executing graduation transactions:', step.transactions.length);
           await db.transact(step.transactions);
+          console.log('✅ Graduation transactions completed');
+        } else {
+          console.log('⚠️ No graduation transactions to execute');
         }
         
         await new Promise(resolve => setTimeout(resolve, 100));
         setGraduatingPieces(new Set());
+        
+        // Check for win condition after graduation
+        if (playerId && gameId) {
+          console.log('🔍 Checking win condition after graduation for player:', playerId);
+          console.log('Current board state:', board.map(row => row.map(cell => cell ? `${cell.type}(${cell.playerId})` : '.')));
+          console.log('Current pieces:', pieces.filter(p => !p.inPool).map(p => `${p.type}(${p.playerId}) at ${p.position}`));
+          const hasWon = checkWinCondition(board, pieces, playerId);
+          if (hasWon) {
+            console.log('🎉 WIN DETECTED! Setting game status to finished');
+            await db.transact([
+              db.tx.games[gameId].update({
+                status: 'finished',
+                winner: playerId,
+                updatedAt: Date.now(),
+              })
+            ]);
+            setIsAnimating(false);
+            return; // Stop processing further animation steps
+          } else {
+            console.log('❌ No win condition met after graduation');
+          }
+        } else {
+          console.log('⚠️ Missing playerId or gameId for win check');
+        }
+        
+      } else if (step.type === 'win') {
+        // Handle immediate win condition
+        console.log('🎉 IMMEDIATE WIN! Executing win transaction');
+        if (step.transactions.length > 0) {
+          await db.transact(step.transactions);
+        }
+        setIsAnimating(false);
+        return; // Stop all further processing
         
       } else if (step.type === 'fall') {
         // Animate pieces falling off board
@@ -619,28 +695,36 @@ export default function EnhancedMultiplayerBoop() {
     const kittensToGraduate = piecesToGraduate.filter(p => p?.type === 'kitten');
     const catsInLine = piecesToGraduate.filter(p => p?.type === 'cat');
 
-    console.log(`Kittens: ${kittensToGraduate.length}, Cats: ${catsInLine.length}`);
+    console.log(`Kittens: ${kittensToGraduate.length}, Cats: ${catsInLine.length}, Total pieces: ${piecesToGraduate.length}`);
 
-    if (kittensToGraduate.length > 0) {
-      console.log('Processing graduation transactions...');
+    // Check if all pieces in line are cats (win condition)
+    // This means: 3 pieces total, all belong to this player, all are cats
+    if (piecesToGraduate.length === 3 && catsInLine.length === 3) {
+      console.log('🏆 WIN CONDITION: 3 cats in a row for this player!');
+      // Don't process any graduation transactions - this will be handled as a win
+      return [];
+    }
+
+    if (piecesToGraduate.length > 0) {
+      console.log('Processing graduation: removing all pieces from board and adding cats to pool...');
       
-      // Remove graduated pieces from board (they disappear instantly)
+      // Remove all pieces in the line from the board
       for (const piece of piecesToGraduate) {
         if (piece) {
-          console.log(`Deleting piece ${piece.id}`);
+          console.log(`Removing piece ${piece.id} from board`);
           graduationTransactions.push(
             db.tx.pieces[piece.id].delete()
           );
         }
       }
 
-      // Add cats to pool
-      const newCatCount = kittensToGraduate.length + catsInLine.length;
-      console.log(`Adding ${newCatCount} cats to pool (reserve cats: ${pieceOwner.reserveCats})`);
+      // Add cats to pool for all pieces (kittens upgrade to cats, cats stay as cats)
+      const totalCatsToAdd = piecesToGraduate.length;
+      console.log(`Adding ${totalCatsToAdd} cats to pool (reserve cats: ${pieceOwner.reserveCats})`);
       
-      for (let i = 0; i < newCatCount && pieceOwner.reserveCats > 0; i++) {
+      for (let i = 0; i < totalCatsToAdd && pieceOwner.reserveCats > 0; i++) {
         const newCatId = id();
-        console.log(`Creating new cat ${newCatId}`);
+        console.log(`Creating new cat ${newCatId} in pool`);
         graduationTransactions.push(
           db.tx.pieces[newCatId].update({
             gameId: gameId,
@@ -652,20 +736,23 @@ export default function EnhancedMultiplayerBoop() {
       }
 
       // Update reserve cats
-      const newReserveCats = Math.max(0, pieceOwner.reserveCats - newCatCount);
+      const newReserveCats = Math.max(0, pieceOwner.reserveCats - totalCatsToAdd);
       console.log(`Updating reserve cats from ${pieceOwner.reserveCats} to ${newReserveCats}`);
       graduationTransactions.push(
         db.tx.players[pieceOwner.id].update({
           reserveCats: newReserveCats,
         })
       );
+      console.log(`✅ Created ${graduationTransactions.length} graduation transactions`);
     } else {
       console.log('No kittens to graduate');
     }
 
     console.log(`Generated ${graduationTransactions.length} graduation transactions`);
     return graduationTransactions;
-  };  // Calculate all boop effects (including chain reactions) without executing them
+  };
+
+  // Calculate all boop effects (including chain reactions) without executing them
   const calculateBoopEffects = (sourceRow: number, sourceCol: number, sourcePieceType: string, currentBoard: any[][]) => {
     console.log('Calculating boop effects for', sourcePieceType, 'at', sourceRow, sourceCol);
     
@@ -735,7 +822,7 @@ export default function EnhancedMultiplayerBoop() {
                     const graduationTransactions = handleGraduationInCalculation(graduationLine, currentBoard, pieceOwner);
                     transactions.push(...graduationTransactions);
                     
-                    // Remove graduated pieces from board state (they no longer participate)
+                    // Remove graduated pieces from board state (they go to pool)
                     graduationLine.forEach(([gRow, gCol]) => {
                       console.log(`Removing graduated piece at (${gRow},${gCol})`);
                       currentBoard[gRow][gCol] = null;
@@ -827,8 +914,16 @@ export default function EnhancedMultiplayerBoop() {
     const kittensToGraduate = piecesToGraduate.filter(p => p?.type === 'kitten');
     const catsInLine = piecesToGraduate.filter(p => p?.type === 'cat');
 
-    if (kittensToGraduate.length > 0) {
-      // Remove graduated pieces from board (they disappear instantly)
+    // Check if all pieces in line are cats (win condition)
+    // This means: 3 pieces total, all belong to this player, all are cats
+    if (piecesToGraduate.length === 3 && catsInLine.length === 3) {
+      console.log('🏆 WIN CONDITION: 3 cats in a row for this player!');
+      // This should trigger a win condition check
+      return;
+    }
+
+    if (piecesToGraduate.length > 0) {
+      // Remove all pieces in the line from the board and add cats to pool
       for (const piece of piecesToGraduate) {
         if (piece) {
           transactions.push(
@@ -837,9 +932,9 @@ export default function EnhancedMultiplayerBoop() {
         }
       }
 
-      // Add cats to pool
-      const newCatCount = kittensToGraduate.length + catsInLine.length;
-      for (let i = 0; i < newCatCount && currentPlayer.reserveCats > 0; i++) {
+      // Add cats to pool for all pieces (kittens upgrade to cats, cats stay as cats)
+      const totalCatsToAdd = piecesToGraduate.length;
+      for (let i = 0; i < totalCatsToAdd && currentPlayer.reserveCats > 0; i++) {
         const newCatId = id();
         transactions.push(
           db.tx.pieces[newCatId].update({
@@ -854,7 +949,7 @@ export default function EnhancedMultiplayerBoop() {
       // Update reserve cats
       transactions.push(
         db.tx.players[playerId].update({
-          reserveCats: Math.max(0, currentPlayer.reserveCats - newCatCount),
+          reserveCats: Math.max(0, currentPlayer.reserveCats - totalCatsToAdd),
         })
       );
 
