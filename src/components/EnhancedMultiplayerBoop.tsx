@@ -376,55 +376,9 @@ export default function EnhancedMultiplayerBoop() {
     }> = [];
     
     const processedPieces = new Set<string>();
-    const boopQueue = [{row: sourceRow, col: sourceCol, type: sourcePieceType}];
     
-    // Check initial graduation
-    const currentPlayer = players.find(p => p.id === playerId);
-    if (currentPlayer) {
-      const initialGraduationLine = checkThreeInLine(currentBoard, sourceRow, sourceCol, currentPlayer.color);
-      if (initialGraduationLine) {
-        console.log('Initial graduation detected');
-        
-        // First check if this would be a win condition (3 cats in a row)
-        const piecesInLine = initialGraduationLine.map(([row, col]) => currentBoard[row][col])
-          .filter(piece => piece && piece.playerId === currentPlayer.id);
-        const catsInLine = piecesInLine.filter(p => p?.type === 'cat');
-        
-        if (piecesInLine.length === 3 && catsInLine.length === 3) {
-          console.log('🏆 WIN CONDITION: 3 cats in a row detected immediately!');
-          // Add a win step instead of graduation
-          if (gameId) {
-            animationSteps.push({
-              type: 'win' as any,
-              pieces: [],
-              transactions: [db.tx.games[gameId].update({
-                status: 'finished',
-                winner: currentPlayer.id,
-                updatedAt: Date.now(),
-              })]
-            });
-          }
-          return animationSteps;
-        }
-        
-        const graduationTransactions = handleGraduationInCalculation(initialGraduationLine, currentBoard, currentPlayer);
-        const graduatedPieces = initialGraduationLine.map(([gRow, gCol]) => {
-          const piece = currentBoard[gRow][gCol];
-          // Remove pieces from board - they graduate and go to pool
-          currentBoard[gRow][gCol] = null;
-          return {id: piece?.id || '', fromRow: gRow, fromCol: gCol};
-        }).filter(p => p.id);
-        
-        animationSteps.push({
-          type: 'graduation',
-          pieces: graduatedPieces,
-          transactions: graduationTransactions
-        });
-        
-        // Don't process boops if initial placement graduates
-        return animationSteps;
-      }
-    }
+    // Start with the placed piece in the boop queue
+    const boopQueue = [{row: sourceRow, col: sourceCol, type: selectedPieceType}];
     
     let iteration = 0;
     const maxIterations = currentGameSettings.allowChainReactions ? 5 : 1;
@@ -476,38 +430,6 @@ export default function EnhancedMultiplayerBoop() {
                   position: coordsToPosition(pushRow, pushCol)
                 };
                 currentBoard[adjRow][adjCol] = null;
-                
-                // Check for graduation after this move
-                const pieceOwner = players.find(p => p.id === adjacentPiece.playerId);
-                if (pieceOwner) {
-                  const graduationLine = checkThreeInLine(currentBoard, pushRow, pushCol, pieceOwner.color);
-                  if (graduationLine) {
-                    console.log('Graduation after boop detected');
-                    const graduationTransactions = handleGraduationInCalculation(graduationLine, currentBoard, pieceOwner);
-                    const graduatedPieces = graduationLine.map(([gRow, gCol]) => {
-                      const piece = currentBoard[gRow][gCol];
-                      // Remove pieces from board - they graduate and go to pool
-                      currentBoard[gRow][gCol] = null;
-                      return {id: piece?.id || '', fromRow: gRow, fromCol: gCol};
-                    }).filter(p => p.id);
-                    
-                    // Add graduation step after this move
-                    animationSteps.push({
-                      type: 'move',
-                      pieces: movePieces,
-                      transactions: moveTransactions
-                    });
-                    
-                    animationSteps.push({
-                      type: 'graduation',
-                      pieces: graduatedPieces,
-                      transactions: graduationTransactions
-                    });
-                    
-                    // Skip adding to chain queue since it graduated
-                    continue;
-                  }
-                }
                 
                 if (currentGameSettings.allowChainReactions) {
                   newlyMovedPieces.push({
@@ -561,6 +483,66 @@ export default function EnhancedMultiplayerBoop() {
       
       if (!currentGameSettings.allowChainReactions) {
         break;
+      }
+    }
+    
+    // After all booping is complete, check for graduations
+    console.log('🎓 Checking for graduations after booping phase...');
+    const currentPlayer = players.find(p => p.id === playerId);
+    if (currentPlayer) {
+      // Check for graduations on the entire board
+      for (let row = 0; row < 6; row++) {
+        for (let col = 0; col < 6; col++) {
+          const piece = currentBoard[row][col];
+          if (piece && piece.playerId === currentPlayer.id) {
+            const graduationLine = checkThreeInLine(currentBoard, row, col, currentPlayer.color);
+            if (graduationLine) {
+              console.log(`Graduation found at (${row},${col}):`, graduationLine);
+              
+              // Check if this would be a win condition (3 cats in a row)
+              const piecesInLine = graduationLine.map(([r, c]) => currentBoard[r][c])
+                .filter(p => p && p.playerId === currentPlayer.id);
+              const catsInLine = piecesInLine.filter(p => p?.type === 'cat');
+              
+              if (piecesInLine.length === 3 && catsInLine.length === 3) {
+                console.log('🏆 WIN CONDITION: 3 cats in a row detected after booping!');
+                // Add a win step
+                if (gameId) {
+                  animationSteps.push({
+                    type: 'win' as any,
+                    pieces: [],
+                    transactions: [db.tx.games[gameId].update({
+                      status: 'finished',
+                      winner: currentPlayer.id,
+                      updatedAt: Date.now(),
+                    })]
+                  });
+                }
+                return animationSteps;
+              }
+              
+              // Process graduation
+              const graduationTransactions = handleGraduationInCalculation(graduationLine, currentBoard, currentPlayer);
+              const graduatedPieces = graduationLine.map(([gRow, gCol]) => {
+                const piece = currentBoard[gRow][gCol];
+                // Remove pieces from board - they graduate and go to pool
+                currentBoard[gRow][gCol] = null;
+                return {id: piece?.id || '', fromRow: gRow, fromCol: gCol};
+              }).filter(p => p.id);
+              
+              if (graduatedPieces.length > 0) {
+                animationSteps.push({
+                  type: 'graduation',
+                  pieces: graduatedPieces,
+                  transactions: graduationTransactions
+                });
+                
+                // Only handle one graduation at a time to avoid conflicts
+                break;
+              }
+            }
+          }
+        }
       }
     }
     
@@ -808,35 +790,7 @@ export default function EnhancedMultiplayerBoop() {
                 };
                 currentBoard[adjRow][adjCol] = null;
                 
-                // Check if this move creates a graduation for the moved piece's owner
-                const pieceOwner = players.find(p => p.id === adjacentPiece.playerId);
-                if (pieceOwner) {
-                  console.log(`Checking graduation for ${pieceOwner.name}'s ${adjacentPiece.type} at (${pushRow},${pushCol})`);
-                  const graduationLine = checkThreeInLine(currentBoard, pushRow, pushCol, pieceOwner.color);
-                  console.log('Graduation check result:', graduationLine);
-                  
-                  if (graduationLine) {
-                    console.log(`🎓 GRADUATION detected at (${pushRow},${pushCol}) - removing graduated pieces`);
-                    
-                    // Handle graduation immediately in our calculations
-                    const graduationTransactions = handleGraduationInCalculation(graduationLine, currentBoard, pieceOwner);
-                    transactions.push(...graduationTransactions);
-                    
-                    // Remove graduated pieces from board state (they go to pool)
-                    graduationLine.forEach(([gRow, gCol]) => {
-                      console.log(`Removing graduated piece at (${gRow},${gCol})`);
-                      currentBoard[gRow][gCol] = null;
-                    });
-                    
-                    // Don't add graduated pieces to chain reaction queue
-                    console.log('Skipping chain reaction for graduated piece');
-                    continue;
-                  } else {
-                    console.log('No graduation detected');
-                  }
-                }
-                
-                // Add moved piece to queue for potential chain reactions only if it didn't graduate
+                // Add moved piece to queue for potential chain reactions
                 if (currentGameSettings.allowChainReactions) {
                   boopQueue.push({
                     row: pushRow,
