@@ -12,6 +12,7 @@ type Schema = {
     status: string;
     updatedAt: number;
     winner?: string;
+    settings?: string; // JSON string containing game settings
   };
   players: {
     id: string;

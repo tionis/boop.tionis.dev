@@ -4,6 +4,16 @@ import React, { useState, useEffect } from 'react';
 import { db } from '@/lib/instant';
 import { id } from '@instantdb/react';
 
+// Game settings type
+type GameSettings = {
+  allowChainReactions: boolean;
+};
+
+// Default game settings
+const defaultSettings: GameSettings = {
+  allowChainReactions: false,
+};
+
 // Game logic functions
 function positionToCoords(position: string): [number, number] {
   return position.split(',').map(Number) as [number, number];
@@ -102,6 +112,14 @@ export default function EnhancedMultiplayerBoop() {
   const [isJoining, setIsJoining] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [isCopied, setIsCopied] = useState(false);
+  const [gameSettings, setGameSettings] = useState<GameSettings>(defaultSettings);
+  const [showSettings, setShowSettings] = useState(false);
+  
+  // Animation states
+  const [animatingPieces, setAnimatingPieces] = useState<Set<string>>(new Set());
+  const [graduatingPieces, setGraduatingPieces] = useState<Set<string>>(new Set());
+  const [fallingPieces, setFallingPieces] = useState<Set<string>>(new Set());
+  const [isAnimating, setIsAnimating] = useState(false);
 
   const { isLoading, error, data } = db.useQuery(
     gameId
@@ -130,6 +148,11 @@ export default function EnhancedMultiplayerBoop() {
   const pieces = data?.pieces || [];
   const currentPlayer = players.find(p => p.id === playerId);
   const opponentPlayer = players.find(p => p.id !== playerId);
+
+  // Parse game settings from the current game
+  const currentGameSettings: GameSettings = currentGame?.settings 
+    ? JSON.parse(currentGame.settings) 
+    : defaultSettings;
 
   // Build board state from pieces
   const board: Array<Array<any | null>> = Array(6).fill(null).map(() => Array(6).fill(null));
@@ -169,6 +192,7 @@ export default function EnhancedMultiplayerBoop() {
           currentPlayer: newPlayerId,
           status: 'waiting',
           updatedAt: Date.now(),
+          settings: JSON.stringify(gameSettings),
         }),
         db.tx.players[newPlayerId].update({
           gameId: newGameId,
@@ -273,139 +297,578 @@ export default function EnhancedMultiplayerBoop() {
     }
   };
 
-  // Enhanced place piece with boop mechanics
+  // Enhanced place piece with animations
   const placePiece = async (row: number, col: number) => {
-    if (!isMyTurn || board[row][col] !== null || !playerId || !gameId) return;
+    if (!isMyTurn || board[row][col] !== null || !playerId || !gameId || isAnimating) return;
 
     const availablePiece = myPoolPieces.find(p => p.type === selectedPieceType);
     if (!availablePiece) return;
 
     try {
-      const transactions = [];
+      console.log('=== PLACING PIECE WITH ANIMATIONS ===', row, col, selectedPieceType);
+      setIsAnimating(true);
       
-      // Place the piece
-      transactions.push(
+      // 1. Place the piece immediately (no animation needed for placement)
+      await db.transact([
         db.tx.pieces[availablePiece.id].update({
           position: coordsToPosition(row, col),
           inPool: false,
         })
-      );
+      ]);
 
-      // Handle boop mechanics
-      const adjacentPositions = getAdjacentPositions(row, col);
+      // 2. Calculate all effects but execute them with animations
+      const workingBoard = board.map(row => [...row]);
+      const currentPlayer = players.find(p => p.id === playerId);
+      
+      workingBoard[row][col] = {
+        ...availablePiece,
+        type: selectedPieceType,
+        playerId: playerId,
+        position: coordsToPosition(row, col),
+        owner: currentPlayer?.color || 'unknown'
+      };
+      
+      // 3. Calculate all movements and graduations
+      const animationSequence = await calculateAnimationSequence(row, col, selectedPieceType, workingBoard);
+      
+      // 4. Execute animations sequentially
+      await executeAnimationSequence(animationSequence);
+      
+      // 5. Finalize the move
+      setTimeout(async () => {
+        try {
+          await finalizeMove();
+          setIsAnimating(false);
+        } catch (err) {
+          console.error('Error in post-move processing:', err);
+          setIsAnimating(false);
+        }
+      }, 300);
+
+    } catch (err) {
+      console.error('Error placing piece:', err);
+      setIsAnimating(false);
+    }
+  };
+
+  // Calculate animation sequence for all movements and effects
+  const calculateAnimationSequence = async (sourceRow: number, sourceCol: number, sourcePieceType: string, currentBoard: any[][]) => {
+    console.log('Calculating animation sequence...');
+    
+    const animationSteps: Array<{
+      type: 'move' | 'graduation' | 'fall';
+      pieces: Array<{id: string, fromRow?: number, fromCol?: number, toRow?: number, toCol?: number}>;
+      transactions: any[];
+    }> = [];
+    
+    const processedPieces = new Set<string>();
+    const boopQueue = [{row: sourceRow, col: sourceCol, type: sourcePieceType}];
+    
+    // Check initial graduation
+    const currentPlayer = players.find(p => p.id === playerId);
+    if (currentPlayer) {
+      const initialGraduationLine = checkThreeInLine(currentBoard, sourceRow, sourceCol, currentPlayer.color);
+      if (initialGraduationLine) {
+        console.log('Initial graduation detected');
+        const graduationTransactions = handleGraduationInCalculation(initialGraduationLine, currentBoard, currentPlayer);
+        const graduatedPieces = initialGraduationLine.map(([gRow, gCol]) => {
+          const piece = currentBoard[gRow][gCol];
+          currentBoard[gRow][gCol] = null;
+          return {id: piece?.id || '', fromRow: gRow, fromCol: gCol};
+        }).filter(p => p.id);
+        
+        animationSteps.push({
+          type: 'graduation',
+          pieces: graduatedPieces,
+          transactions: graduationTransactions
+        });
+        
+        // Don't process boops if initial placement graduates
+        return animationSteps;
+      }
+    }
+    
+    let iteration = 0;
+    const maxIterations = currentGameSettings.allowChainReactions ? 5 : 1;
+    
+    while (boopQueue.length > 0 && iteration < maxIterations) {
+      iteration++;
+      const currentBooper = boopQueue.shift()!;
+      const booperKey = `${currentBooper.row},${currentBooper.col}`;
+      
+      if (processedPieces.has(booperKey)) continue;
+      processedPieces.add(booperKey);
+      
+      const adjacentPositions = getAdjacentPositions(currentBooper.row, currentBooper.col);
+      const moveTransactions = [];
+      const movePieces = [];
+      const fallTransactions = [];
+      const fallPieces = [];
+      const newlyMovedPieces = [];
       
       for (const [adjRow, adjCol] of adjacentPositions) {
-        const adjacentPiece = board[adjRow][adjCol];
+        const adjacentPiece = currentBoard[adjRow]?.[adjCol];
+        
         if (adjacentPiece) {
-          // Calculate push direction
-          const pushRow = adjRow + (adjRow - row);
-          const pushCol = adjCol + (adjCol - col);
-          
-          // Check if piece can be booped by this piece type
-          const canBoop = selectedPieceType === 'cat' || adjacentPiece.type === 'kitten';
+          const canBoop = currentBooper.type === 'cat' || adjacentPiece.type === 'kitten';
           
           if (canBoop) {
-            // Check if push destination is valid
-            if (pushRow >= 0 && pushRow < 6 && pushCol >= 0 && pushCol < 6 && 
-                board[pushRow][pushCol] === null) {
-              // Move piece to new position
-              transactions.push(
+            const pushRow = adjRow + (adjRow - currentBooper.row);
+            const pushCol = adjCol + (adjCol - currentBooper.col);
+            
+            if (pushRow >= 0 && pushRow < 6 && pushCol >= 0 && pushCol < 6) {
+              if (!currentBoard[pushRow]?.[pushCol]) {
+                // Valid move
+                moveTransactions.push(
+                  db.tx.pieces[adjacentPiece.id].update({
+                    position: coordsToPosition(pushRow, pushCol),
+                  })
+                );
+                
+                movePieces.push({
+                  id: adjacentPiece.id,
+                  fromRow: adjRow,
+                  fromCol: adjCol,
+                  toRow: pushRow,
+                  toCol: pushCol
+                });
+                
+                currentBoard[pushRow][pushCol] = {
+                  ...adjacentPiece,
+                  position: coordsToPosition(pushRow, pushCol)
+                };
+                currentBoard[adjRow][adjCol] = null;
+                
+                // Check for graduation after this move
+                const pieceOwner = players.find(p => p.id === adjacentPiece.playerId);
+                if (pieceOwner) {
+                  const graduationLine = checkThreeInLine(currentBoard, pushRow, pushCol, pieceOwner.color);
+                  if (graduationLine) {
+                    console.log('Graduation after boop detected');
+                    const graduationTransactions = handleGraduationInCalculation(graduationLine, currentBoard, pieceOwner);
+                    const graduatedPieces = graduationLine.map(([gRow, gCol]) => {
+                      const piece = currentBoard[gRow][gCol];
+                      currentBoard[gRow][gCol] = null;
+                      return {id: piece?.id || '', fromRow: gRow, fromCol: gCol};
+                    }).filter(p => p.id);
+                    
+                    // Add graduation step after this move
+                    animationSteps.push({
+                      type: 'move',
+                      pieces: movePieces,
+                      transactions: moveTransactions
+                    });
+                    
+                    animationSteps.push({
+                      type: 'graduation',
+                      pieces: graduatedPieces,
+                      transactions: graduationTransactions
+                    });
+                    
+                    // Skip adding to chain queue since it graduated
+                    continue;
+                  }
+                }
+                
+                if (currentGameSettings.allowChainReactions) {
+                  newlyMovedPieces.push({
+                    row: pushRow,
+                    col: pushCol,
+                    type: adjacentPiece.type
+                  });
+                }
+              }
+            } else {
+              // Piece falls off board
+              fallTransactions.push(
                 db.tx.pieces[adjacentPiece.id].update({
-                  position: coordsToPosition(pushRow, pushCol),
+                  position: null,
+                  inPool: true,
                 })
               );
+              
+              fallPieces.push({
+                id: adjacentPiece.id,
+                fromRow: adjRow,
+                fromCol: adjCol
+              });
+              
+              currentBoard[adjRow][adjCol] = null;
+            }
+          }
+        }
+      }
+      
+      // Add move step if we have moves
+      if (movePieces.length > 0) {
+        animationSteps.push({
+          type: 'move',
+          pieces: movePieces,
+          transactions: moveTransactions
+        });
+      }
+      
+      // Add fall step if we have falls
+      if (fallPieces.length > 0) {
+        animationSteps.push({
+          type: 'fall',
+          pieces: fallPieces,
+          transactions: fallTransactions
+        });
+      }
+      
+      // Add newly moved pieces to queue
+      boopQueue.push(...newlyMovedPieces);
+      
+      if (!currentGameSettings.allowChainReactions) {
+        break;
+      }
+    }
+    
+    return animationSteps;
+  };
+
+  // Execute animation sequence with proper timing
+  const executeAnimationSequence = async (animationSteps: any[]) => {
+    console.log(`Executing ${animationSteps.length} animation steps`);
+    
+    for (let i = 0; i < animationSteps.length; i++) {
+      const step = animationSteps[i];
+      console.log(`Animation step ${i + 1}: ${step.type} with ${step.pieces.length} pieces`);
+      
+      if (step.type === 'move') {
+        // Animate piece movements
+        const animatingIds = new Set(step.pieces.map((p: any) => p.id as string)) as Set<string>;
+        setAnimatingPieces(animatingIds);
+        
+        // Wait for CSS animation
+        await new Promise(resolve => setTimeout(resolve, 300));
+        
+        // Execute database transaction
+        if (step.transactions.length > 0) {
+          await db.transact(step.transactions);
+        }
+        
+        // Wait for database to update
+        await new Promise(resolve => setTimeout(resolve, 100));
+        
+        setAnimatingPieces(new Set());
+        
+      } else if (step.type === 'graduation') {
+        // Animate graduation
+        const graduatingIds = new Set(step.pieces.map((p: any) => p.id as string)) as Set<string>;
+        setGraduatingPieces(graduatingIds);
+        
+        // Wait for graduation animation
+        await new Promise(resolve => setTimeout(resolve, 600));
+        
+        // Execute graduation transactions
+        if (step.transactions.length > 0) {
+          await db.transact(step.transactions);
+        }
+        
+        await new Promise(resolve => setTimeout(resolve, 100));
+        setGraduatingPieces(new Set());
+        
+      } else if (step.type === 'fall') {
+        // Animate pieces falling off board
+        const fallingIds = new Set(step.pieces.map((p: any) => p.id as string)) as Set<string>;
+        setFallingPieces(fallingIds);
+        
+        // Wait for fall animation
+        await new Promise(resolve => setTimeout(resolve, 500));
+        
+        // Execute fall transactions
+        if (step.transactions.length > 0) {
+          await db.transact(step.transactions);
+        }
+        
+        await new Promise(resolve => setTimeout(resolve, 100));
+        setFallingPieces(new Set());
+      }
+    }
+  };
+  const createBoardFromPieces = (allPieces: any[]): (any | null)[][] => {
+    const newBoard: (any | null)[][] = Array(6).fill(null).map(() => Array(6).fill(null));
+    
+    allPieces.forEach(piece => {
+      if (piece.position && !piece.inPool) {
+        const [row, col] = positionToCoords(piece.position);
+        if (row >= 0 && row < 6 && col >= 0 && col < 6) {
+          newBoard[row][col] = piece;
+        }
+      }
+    });
+    
+    return newBoard;
+  };
+
+  // Handle graduation during calculation phase
+  const handleGraduationInCalculation = (graduationLine: Array<[number, number]>, currentBoard: any[][], pieceOwner: any) => {
+    console.log('🎓 Handling graduation in calculation for', pieceOwner.name, 'line:', graduationLine);
+    
+    const graduationTransactions = [];
+    const piecesToGraduate = graduationLine.map(([row, col]) => {
+      const piece = currentBoard[row][col];
+      console.log(`Piece at (${row},${col}):`, piece ? `${piece.type} owned by ${piece.playerId}` : 'empty');
+      return piece;
+    }).filter(piece => piece && piece.playerId === pieceOwner.id);
+
+    console.log('Pieces to graduate:', piecesToGraduate.map(p => `${p.type} at ${p.position}`));
+
+    const kittensToGraduate = piecesToGraduate.filter(p => p?.type === 'kitten');
+    const catsInLine = piecesToGraduate.filter(p => p?.type === 'cat');
+
+    console.log(`Kittens: ${kittensToGraduate.length}, Cats: ${catsInLine.length}`);
+
+    if (kittensToGraduate.length > 0) {
+      console.log('Processing graduation transactions...');
+      
+      // Remove graduated pieces from board (they disappear instantly)
+      for (const piece of piecesToGraduate) {
+        if (piece) {
+          console.log(`Deleting piece ${piece.id}`);
+          graduationTransactions.push(
+            db.tx.pieces[piece.id].delete()
+          );
+        }
+      }
+
+      // Add cats to pool
+      const newCatCount = kittensToGraduate.length + catsInLine.length;
+      console.log(`Adding ${newCatCount} cats to pool (reserve cats: ${pieceOwner.reserveCats})`);
+      
+      for (let i = 0; i < newCatCount && pieceOwner.reserveCats > 0; i++) {
+        const newCatId = id();
+        console.log(`Creating new cat ${newCatId}`);
+        graduationTransactions.push(
+          db.tx.pieces[newCatId].update({
+            gameId: gameId,
+            playerId: pieceOwner.id,
+            type: 'cat',
+            inPool: true,
+          })
+        );
+      }
+
+      // Update reserve cats
+      const newReserveCats = Math.max(0, pieceOwner.reserveCats - newCatCount);
+      console.log(`Updating reserve cats from ${pieceOwner.reserveCats} to ${newReserveCats}`);
+      graduationTransactions.push(
+        db.tx.players[pieceOwner.id].update({
+          reserveCats: newReserveCats,
+        })
+      );
+    } else {
+      console.log('No kittens to graduate');
+    }
+
+    console.log(`Generated ${graduationTransactions.length} graduation transactions`);
+    return graduationTransactions;
+  };  // Calculate all boop effects (including chain reactions) without executing them
+  const calculateBoopEffects = (sourceRow: number, sourceCol: number, sourcePieceType: string, currentBoard: any[][]) => {
+    console.log('Calculating boop effects for', sourcePieceType, 'at', sourceRow, sourceCol);
+    
+    const transactions = [];
+    const processedPieces = new Set<string>(); // Prevent infinite loops
+    
+    // Queue of pieces that can potentially boop others
+    const boopQueue = [{row: sourceRow, col: sourceCol, type: sourcePieceType}];
+    
+    let iteration = 0;
+    const maxIterations = currentGameSettings.allowChainReactions ? 5 : 1;
+    
+    while (boopQueue.length > 0 && iteration < maxIterations) {
+      iteration++;
+      const currentBooper = boopQueue.shift()!;
+      const booperKey = `${currentBooper.row},${currentBooper.col}`;
+      
+      if (processedPieces.has(booperKey)) continue;
+      processedPieces.add(booperKey);
+      
+      console.log(`Boop iteration ${iteration}: checking ${currentBooper.type} at (${currentBooper.row},${currentBooper.col})`);
+      
+      const adjacentPositions = getAdjacentPositions(currentBooper.row, currentBooper.col);
+      
+      for (const [adjRow, adjCol] of adjacentPositions) {
+        const adjacentPiece = currentBoard[adjRow]?.[adjCol];
+        
+        if (adjacentPiece) {
+          // Check if piece can be booped
+          const canBoop = currentBooper.type === 'cat' || adjacentPiece.type === 'kitten';
+          
+          if (canBoop) {
+            // Calculate push destination
+            const pushRow = adjRow + (adjRow - currentBooper.row);
+            const pushCol = adjCol + (adjCol - currentBooper.col);
+            
+            console.log(`Can boop ${adjacentPiece.type} from (${adjRow},${adjCol}) to (${pushRow},${pushCol})`);
+            
+            if (pushRow >= 0 && pushRow < 6 && pushCol >= 0 && pushCol < 6) {
+              // Check if destination is empty
+              if (!currentBoard[pushRow]?.[pushCol]) {
+                console.log('Valid move - adding transaction');
+                transactions.push(
+                  db.tx.pieces[adjacentPiece.id].update({
+                    position: coordsToPosition(pushRow, pushCol),
+                  })
+                );
+                
+                // Update our working board state
+                currentBoard[pushRow][pushCol] = {
+                  ...adjacentPiece,
+                  position: coordsToPosition(pushRow, pushCol)
+                };
+                currentBoard[adjRow][adjCol] = null;
+                
+                // Check if this move creates a graduation for the moved piece's owner
+                const pieceOwner = players.find(p => p.id === adjacentPiece.playerId);
+                if (pieceOwner) {
+                  console.log(`Checking graduation for ${pieceOwner.name}'s ${adjacentPiece.type} at (${pushRow},${pushCol})`);
+                  const graduationLine = checkThreeInLine(currentBoard, pushRow, pushCol, pieceOwner.color);
+                  console.log('Graduation check result:', graduationLine);
+                  
+                  if (graduationLine) {
+                    console.log(`🎓 GRADUATION detected at (${pushRow},${pushCol}) - removing graduated pieces`);
+                    
+                    // Handle graduation immediately in our calculations
+                    const graduationTransactions = handleGraduationInCalculation(graduationLine, currentBoard, pieceOwner);
+                    transactions.push(...graduationTransactions);
+                    
+                    // Remove graduated pieces from board state (they no longer participate)
+                    graduationLine.forEach(([gRow, gCol]) => {
+                      console.log(`Removing graduated piece at (${gRow},${gCol})`);
+                      currentBoard[gRow][gCol] = null;
+                    });
+                    
+                    // Don't add graduated pieces to chain reaction queue
+                    console.log('Skipping chain reaction for graduated piece');
+                    continue;
+                  } else {
+                    console.log('No graduation detected');
+                  }
+                }
+                
+                // Add moved piece to queue for potential chain reactions only if it didn't graduate
+                if (currentGameSettings.allowChainReactions) {
+                  boopQueue.push({
+                    row: pushRow,
+                    col: pushCol,
+                    type: adjacentPiece.type
+                  });
+                }
+              } else {
+                console.log('Destination blocked');
+              }
             } else {
-              // Piece falls off board - return to pool
+              console.log('Piece falls off board');
               transactions.push(
                 db.tx.pieces[adjacentPiece.id].update({
                   position: null,
                   inPool: true,
                 })
               );
+              
+              // Remove from board
+              currentBoard[adjRow][adjCol] = null;
             }
           }
         }
       }
-
-      // Execute all moves
-      await db.transact(transactions);
-
-      // After a short delay, check for graduation and win conditions
-      setTimeout(async () => {
-        await checkForGraduationAndWin();
-      }, 100);
-
-    } catch (err) {
-      console.error('Error placing piece:', err);
+      
+      // If chain reactions are disabled, only process the initial piece
+      if (!currentGameSettings.allowChainReactions) {
+        break;
+      }
     }
+    
+    console.log(`Calculated ${transactions.length} boop transactions over ${iteration} iterations`);
+    return transactions;
   };
 
-  const checkForGraduationAndWin = async () => {
-    if (!playerId || !gameId) return;
+  // Check for graduations and handle them immediately
+  const checkAndHandleGraduations = async (): Promise<boolean> => {
+    if (!playerId || !gameId || !currentPlayer) return false;
 
-    // Refresh board state
+    // Wait a moment for the database to update, then get fresh board state
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const currentBoard = createBoardFromPieces(pieces);
     const updatedPieces = pieces.filter(p => p.playerId === playerId && !p.inPool);
+    let hasGraduations = false;
     
     // Check for three in a line for graduation
-    let graduationLine: Array<[number, number]> | null = null;
-    
     for (const piece of updatedPieces) {
       if (piece.position) {
         const [row, col] = positionToCoords(piece.position);
         const player = players.find(p => p.id === playerId);
         if (player) {
-          const line = checkThreeInLine(board, row, col, player.color);
+          const line = checkThreeInLine(currentBoard, row, col, player.color);
           if (line) {
-            graduationLine = line;
-            break;
+            hasGraduations = true;
+            await handleGraduation(line);
+            break; // Handle one graduation at a time
           }
         }
       }
     }
 
+    return hasGraduations;
+  };
+
+  // Handle a specific graduation
+  const handleGraduation = async (graduationLine: Array<[number, number]>) => {
+    if (!playerId || !gameId || !currentPlayer) return;
+
     const transactions = [];
+    const piecesToGraduate = graduationLine.map(([row, col]) => {
+      return pieces.find(p => p.position === coordsToPosition(row, col) && p.playerId === playerId);
+    }).filter(Boolean);
 
-    // Handle graduation
-    if (graduationLine && currentPlayer) {
-      const piecesToGraduate = graduationLine.map(([row, col]) => {
-        return pieces.find(p => p.position === coordsToPosition(row, col) && p.playerId === playerId);
-      }).filter(Boolean);
+    const kittensToGraduate = piecesToGraduate.filter(p => p?.type === 'kitten');
+    const catsInLine = piecesToGraduate.filter(p => p?.type === 'cat');
 
-      const kittensToGraduate = piecesToGraduate.filter(p => p?.type === 'kitten');
-      const catsInLine = piecesToGraduate.filter(p => p?.type === 'cat');
-
-      if (kittensToGraduate.length > 0) {
-        // Remove graduated pieces from board
-        for (const piece of piecesToGraduate) {
-          if (piece) {
-            transactions.push(
-              db.tx.pieces[piece.id].delete()
-            );
-          }
-        }
-
-        // Add cats to pool
-        const newCatCount = kittensToGraduate.length + catsInLine.length;
-        for (let i = 0; i < newCatCount && currentPlayer.reserveCats > 0; i++) {
-          const newCatId = id();
+    if (kittensToGraduate.length > 0) {
+      // Remove graduated pieces from board (they disappear instantly)
+      for (const piece of piecesToGraduate) {
+        if (piece) {
           transactions.push(
-            db.tx.pieces[newCatId].update({
-              gameId: gameId,
-              playerId: playerId,
-              type: 'cat',
-              inPool: true,
-            })
+            db.tx.pieces[piece.id].delete()
           );
         }
+      }
 
-        // Update reserve cats
+      // Add cats to pool
+      const newCatCount = kittensToGraduate.length + catsInLine.length;
+      for (let i = 0; i < newCatCount && currentPlayer.reserveCats > 0; i++) {
+        const newCatId = id();
         transactions.push(
-          db.tx.players[playerId].update({
-            reserveCats: Math.max(0, currentPlayer.reserveCats - newCatCount),
+          db.tx.pieces[newCatId].update({
+            gameId: gameId,
+            playerId: playerId,
+            type: 'cat',
+            inPool: true,
           })
         );
       }
+
+      // Update reserve cats
+      transactions.push(
+        db.tx.players[playerId].update({
+          reserveCats: Math.max(0, currentPlayer.reserveCats - newCatCount),
+        })
+      );
+
+      if (transactions.length > 0) {
+        await db.transact(transactions);
+      }
     }
+  };
+
+  // Finalize the move (check win conditions and switch turns)
+  const finalizeMove = async () => {
+    if (!playerId || !gameId) return;
+
+    const transactions = [];
 
     // Check win condition
     const hasWon = checkWinCondition(board, pieces, playerId);
@@ -467,9 +930,46 @@ export default function EnhancedMultiplayerBoop() {
 
             {/* Create Game Section */}
             <div className="border-t border-gray-200 dark:border-gray-600 pt-4">
-              <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-3">
-                Create New Game
-              </h3>
+              <div className="flex items-center justify-between mb-3">
+                <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
+                  Create New Game
+                </h3>
+                <button
+                  onClick={() => setShowSettings(!showSettings)}
+                  className="text-sm text-blue-600 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-200 flex items-center gap-1"
+                >
+                  ⚙️ {showSettings ? 'Hide' : 'Show'} Options
+                </button>
+              </div>
+              
+              {/* Game Settings */}
+              {showSettings && (
+                <div className="mb-4 p-3 bg-gray-50 dark:bg-gray-700 rounded-lg border border-gray-200 dark:border-gray-600">
+                  <h4 className="text-sm font-medium text-gray-900 dark:text-gray-100 mb-3">Game Options</h4>
+                  <div className="space-y-3">
+                    <label className="flex items-start gap-3 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={gameSettings.allowChainReactions}
+                        onChange={(e) => setGameSettings(prev => ({
+                          ...prev,
+                          allowChainReactions: e.target.checked
+                        }))}
+                        className="mt-0.5 rounded border-gray-300 dark:border-gray-600 text-blue-600 focus:ring-blue-500 dark:focus:ring-blue-400"
+                      />
+                      <div>
+                        <div className="text-sm font-medium text-gray-900 dark:text-gray-100">
+                          Allow Chain Reactions
+                        </div>
+                        <div className="text-xs text-gray-600 dark:text-gray-400">
+                          When enabled, moved pieces can trigger additional boops, creating chain reactions across the board.
+                        </div>
+                      </div>
+                    </label>
+                  </div>
+                </div>
+              )}
+              
               <button
                 onClick={createGame}
                 disabled={!playerName.trim() || isCreating || isJoining}
@@ -648,11 +1148,17 @@ export default function EnhancedMultiplayerBoop() {
           
           {currentGame.status === 'playing' && (
             <div className={`px-4 py-3 rounded mb-4 border ${
-              isMyTurn 
-                ? 'bg-green-100 dark:bg-green-900 border-green-400 dark:border-green-600 text-green-800 dark:text-green-200' 
-                : 'bg-blue-100 dark:bg-blue-900 border-blue-400 dark:border-blue-600 text-blue-800 dark:text-blue-200'
+              isAnimating
+                ? 'bg-yellow-100 dark:bg-yellow-900 border-yellow-400 dark:border-yellow-600 text-yellow-800 dark:text-yellow-200'
+                : isMyTurn 
+                  ? 'bg-green-100 dark:bg-green-900 border-green-400 dark:border-green-600 text-green-800 dark:text-green-200' 
+                  : 'bg-blue-100 dark:bg-blue-900 border-blue-400 dark:border-blue-600 text-blue-800 dark:text-blue-200'
             }`}>
-              {isMyTurn ? "Your turn!" : `${opponentPlayer?.name}'s turn`}
+              {isAnimating 
+                ? "🎬 Playing animations..." 
+                : isMyTurn 
+                  ? "Your turn!" 
+                  : `${opponentPlayer?.name}'s turn`}
             </div>
           )}
 
@@ -689,10 +1195,16 @@ export default function EnhancedMultiplayerBoop() {
                     >
                       {cell && (
                         <div
-                          className={`w-10 h-10 rounded-full flex items-center justify-center text-white font-bold shadow-lg ${
+                          className={`w-10 h-10 rounded-full flex items-center justify-center text-white font-bold shadow-lg transition-all duration-500 ${
                             cell.owner === 'orange' 
                               ? 'bg-gradient-to-br from-orange-400 to-orange-600' 
                               : 'bg-gradient-to-br from-gray-500 to-gray-700'
+                          } ${
+                            animatingPieces.has(cell.id) ? 'piece-move' : ''
+                          } ${
+                            graduatingPieces.has(cell.id) ? 'piece-graduation' : ''
+                          } ${
+                            fallingPieces.has(cell.id) ? 'piece-fall-off' : ''
                           }`}
                         >
                           {cell.type === 'kitten' ? '🐱' : '🦁'}
@@ -788,13 +1300,35 @@ export default function EnhancedMultiplayerBoop() {
 
             {/* Game Rules */}
             <div className="p-4 bg-white dark:bg-gray-800 rounded-lg shadow-xl border border-gray-200 dark:border-gray-700">
-              <h3 className="font-bold text-lg mb-3 text-gray-900 dark:text-gray-100">Quick Rules</h3>
-              <ul className="text-sm space-y-2 text-gray-700 dark:text-gray-300">
-                <li>• Place pieces to "boop" adjacent pieces</li>
-                <li>• Get 3 kittens in a row to graduate them to cats</li>
-                <li>• Win with 3 cats in a row or 8 cats on board</li>
-                <li>• Cats can boop kittens, but not vice versa</li>
-              </ul>
+              <h3 className="font-bold text-lg mb-3 text-gray-900 dark:text-gray-100">Game Info</h3>
+              
+              {/* Current Game Settings */}
+              <div className="mb-3 pb-3 border-b border-gray-200 dark:border-gray-600">
+                <h4 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">Settings</h4>
+                <div className="text-xs text-gray-600 dark:text-gray-400 space-y-1">
+                  <div className="flex items-center gap-2">
+                    {currentGameSettings.allowChainReactions ? (
+                      <span className="text-green-600 dark:text-green-400">✓ Chain Reactions</span>
+                    ) : (
+                      <span className="text-gray-500">✗ Chain Reactions</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+              
+              {/* Quick Rules */}
+              <div>
+                <h4 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">Quick Rules</h4>
+                <ul className="text-xs space-y-1 text-gray-600 dark:text-gray-400">
+                  <li>• Place pieces to "boop" adjacent pieces</li>
+                  <li>• Get 3 kittens in a row to graduate them to cats</li>
+                  <li>• Win with 3 cats in a row or 8 cats on board</li>
+                  <li>• Cats can boop kittens, but not vice versa</li>
+                  {currentGameSettings.allowChainReactions && (
+                    <li className="text-amber-600 dark:text-amber-400">• Moved pieces can trigger chain reactions!</li>
+                  )}
+                </ul>
+              </div>
             </div>
 
             {/* Game Controls */}
