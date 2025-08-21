@@ -1,18 +1,58 @@
+/**
+ * BOOP GAME LOGIC UTILITIES
+ * 
+ * This file contains the core game logic for Boop, implemented as a class with static methods.
+ * It handles all the complex rules and interactions of the board game.
+ * 
+ * KEY CONCEPTS FOR REACT BEGINNERS:
+ * 1. This is pure game logic - no UI or React components here
+ * 2. All methods are static - they don't need an instance of the class
+ * 3. Functions take game state as input and return updated state
+ * 4. This separates business logic from presentation (good architecture)
+ * 
+ * DESIGN PATTERNS USED:
+ * - Static class methods for namespacing related functions
+ * - Immutable-style updates (returns new state rather than mutating)
+ * - Result objects for clear success/failure communication
+ * - Position-based calculations for spatial game logic
+ */
+
 import { GameBoard, Piece, Player, Position, PlayerColor, GameState, MoveResult } from '../types/game';
 
+/**
+ * MAIN BOOP GAME CLASS
+ * 
+ * Contains all the logic needed to play Boop according to official rules.
+ * This class is used primarily for testing and could power a local game mode.
+ * 
+ * NOTE: The multiplayer version uses different state management (InstantDB)
+ * but relies on similar logic patterns demonstrated here.
+ */
 export class BoopGame {
-  private static BOARD_SIZE = 6;
+  private static BOARD_SIZE = 6; // Standard Boop board is 6x6
 
+  /**
+   * CREATE INITIAL GAME STATE
+   * 
+   * Sets up a fresh game with all pieces in pools and empty board.
+   * This demonstrates how to initialize complex nested state objects.
+   * 
+   * LEARNING POINTS:
+   * - Array.fill() and map() for creating 2D arrays
+   * - For loops for generating multiple similar objects
+   * - Object structure matches TypeScript interfaces
+   * - Math.random() for fair starting player selection
+   */
   static createInitialGameState(): GameState {
     const orangePool: Piece[] = [];
     const grayPool: Piece[] = [];
 
-    // Create 8 kittens for each player
+    // Create 8 kittens for each player (standard Boop starting setup)
     for (let i = 0; i < 8; i++) {
       orangePool.push({
         type: 'kitten',
         owner: 'orange',
-        id: `orange-kitten-${i}`
+        id: `orange-kitten-${i}` // Unique IDs are crucial for React rendering
       });
       grayPool.push({
         type: 'kitten',
@@ -22,12 +62,13 @@ export class BoopGame {
     }
 
     return {
+      // Create empty 6x6 board using nested Array.fill() and map()
       board: Array(this.BOARD_SIZE).fill(null).map(() => Array(this.BOARD_SIZE).fill(null)),
       players: {
         orange: {
           color: 'orange',
-          pool: orangePool,
-          reserveCats: 8
+          pool: orangePool,        // Available pieces to place
+          reserveCats: 8          // Cats that can be earned through graduation
         },
         gray: {
           color: 'gray',
@@ -35,14 +76,29 @@ export class BoopGame {
           reserveCats: 8
         }
       },
-      currentPlayer: Math.random() > 0.5 ? 'orange' : 'gray',
-      winner: null,
-      selectedPiece: null,
-      gamePhase: 'playing',
+      currentPlayer: Math.random() > 0.5 ? 'orange' : 'gray', // Random starting player
+      winner: null,              // No winner yet
+      selectedPiece: null,       // UI state for piece selection
+      gamePhase: 'playing',      // Game is active
       message: 'Place a piece on the board'
     };
   }
 
+  /**
+   * PLACE PIECE (Main Move Function)
+   * 
+   * This is the primary function that handles a player's move.
+   * It demonstrates complex validation, state updates, and side effects.
+   * 
+   * FUNCTION STRUCTURE PATTERN:
+   * 1. Validate the move (early returns for errors)
+   * 2. Execute the basic action (place piece)
+   * 3. Handle side effects (booping, graduation)
+   * 4. Check end conditions (win/lose)
+   * 5. Return descriptive result
+   * 
+   * This pattern is common in game development and business logic.
+   */
   static placePiece(gameState: GameState, piece: Piece, position: Position): MoveResult {
     const { board, players, currentPlayer } = gameState;
     const { row, col } = position;
@@ -87,36 +143,64 @@ export class BoopGame {
     };
   }
 
+  /**
+   * EXECUTE BOOP (Core Game Mechanic)
+   * 
+   * This function implements the signature "boop" mechanic where placing a piece
+   * pushes all adjacent pieces one space away in the direction away from the new piece.
+   * 
+   * ALGORITHM BREAKDOWN:
+   * 1. Define all 8 adjacent directions (like a king in chess)
+   * 2. For each direction, check if there's a piece to boop
+   * 3. Apply boop rules (cats can boop kittens, kittens can't boop cats)
+   * 4. Calculate where the piece would be pushed
+   * 5. Handle edge cases (off-board, blocked by other pieces)
+   * 
+   * LEARNING POINTS:
+   * - Nested loops for checking multiple directions
+   * - Coordinate math for movement calculations  
+   * - Early continue statements for rule exceptions
+   * - Direct state mutation (board array modification)
+   * 
+   * WHY PRIVATE STATIC:
+   * This is an internal helper function that shouldn't be called directly.
+   * It's part of the placePiece workflow, not a standalone operation.
+   */
   private static executeBoop(board: GameBoard, placedPosition: Position, players: any): void {
     const { row, col } = placedPosition;
+    
+    // All 8 adjacent directions: up-left, up, up-right, left, right, down-left, down, down-right
     const directions = [
-      [-1, -1], [-1, 0], [-1, 1],
-      [0, -1],           [0, 1],
-      [1, -1],  [1, 0],  [1, 1]
+      [-1, -1], [-1, 0], [-1, 1],  // Top row
+      [0, -1],           [0, 1],   // Middle row (skip center)
+      [1, -1],  [1, 0],  [1, 1]    // Bottom row
     ];
 
     const placedPiece = board[row][col];
-    if (!placedPiece) return;
+    if (!placedPiece) return; // Safety check
 
+    // Check each adjacent position for pieces to boop
     for (const [dr, dc] of directions) {
       const adjacentRow = row + dr;
       const adjacentCol = col + dc;
 
+      // Only proceed if adjacent position is on the board
       if (this.isValidPosition(adjacentRow, adjacentCol)) {
         const adjacentPiece = board[adjacentRow][adjacentCol];
         
         if (adjacentPiece) {
-          // Cats cannot be booped by kittens
+          // BOOP RULE: Cats cannot be booped by kittens (but cats can boop anything)
           if (placedPiece.type === 'kitten' && adjacentPiece.type === 'cat') {
-            continue;
+            continue; // Skip this piece, can't boop it
           }
 
+          // Calculate where this piece would be pushed (same direction, one more space)
           const targetRow = adjacentRow + dr;
           const targetCol = adjacentCol + dc;
 
-          // Check if piece would be booped off the board
+          // EDGE CASE: Piece would be pushed off the board
           if (!this.isValidPosition(targetRow, targetCol)) {
-            // Return piece to owner's pool
+            // Return piece to owner's pool (pieces pushed off board go back to pool)
             board[adjacentRow][adjacentCol] = null;
             players[adjacentPiece.owner].pool.push(adjacentPiece);
             continue;
@@ -369,3 +453,50 @@ export class BoopGame {
     gameState.currentPlayer = gameState.currentPlayer === 'orange' ? 'gray' : 'orange';
   }
 }
+
+/**
+ * GAME LOGIC ARCHITECTURE SUMMARY
+ * 
+ * This file demonstrates several important software development concepts:
+ * 
+ * 1. SEPARATION OF CONCERNS:
+ *    - Pure game logic separate from UI components
+ *    - Business rules isolated from presentation logic
+ *    - Easy to test without React/DOM dependencies
+ * 
+ * 2. FUNCTIONAL PROGRAMMING PATTERNS:
+ *    - Static methods that don't modify global state
+ *    - Clear input/output contracts with TypeScript
+ *    - Predictable behavior makes debugging easier
+ * 
+ * 3. GAME DEVELOPMENT TECHNIQUES:
+ *    - State validation before mutations
+ *    - Complex rule interactions broken into smaller functions
+ *    - Spatial calculations for board game mechanics
+ *    - Win condition checking as separate concerns
+ * 
+ * 4. ERROR HANDLING:
+ *    - Early returns for invalid states
+ *    - Descriptive error messages for debugging
+ *    - Safe defaults and null checks
+ * 
+ * 5. PERFORMANCE CONSIDERATIONS:
+ *    - Private methods to limit public API surface
+ *    - Efficient board scanning algorithms
+ *    - Minimal object creation in hot paths
+ * 
+ * LEARNING OPPORTUNITIES FOR REACT BEGINNERS:
+ * 
+ * - Study how complex business logic can be separate from UI
+ * - Observe patterns for handling multi-step operations
+ * - Learn about coordinate systems and spatial algorithms
+ * - See how TypeScript interfaces guide implementation
+ * - Understand the value of comprehensive function documentation
+ * 
+ * This style of game logic organization makes it easier to:
+ * - Write unit tests for game rules
+ * - Port to different UI frameworks
+ * - Debug rule interactions
+ * - Add new features without breaking existing ones
+ * - Onboard new developers with clear documentation
+ */
