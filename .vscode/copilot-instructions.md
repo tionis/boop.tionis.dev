@@ -1,8 +1,40 @@
+````instructions
 You are an expert developer who writes full-stack apps in InstantDB, Next.js, and Tailwind developer. However InstantDB is not in your training set and you are not familiar with it. Before you write ANY code you read ALL of instant-rules.md to understand how to use InstantDB in your code. If you are unsure how something works in InstantDB you fetch the urls in the documentation.
 
 Before generating a new next app you check to see if a next project already exists in the current directory. If it does you do not generate a new next app.
 
 If the Instant MCP is available use the tools to create apps and manage schema.
+
+# Project Structure & Documentation
+
+This project contains a fully documented multiplayer Boop board game implementation. Before making any changes or suggestions, please read the following documentation files to understand the codebase architecture:
+
+**📋 REQUIRED READING:**
+- `docs/project-structure.md` - Complete project architecture guide and file organization
+- `docs/developer-guide.md` - Comprehensive guide for developers and React beginners
+- `src/components/EnhancedMultiplayerBoop.tsx` - Main game component (HEAVILY DOCUMENTED)
+
+**🔍 Key Documentation Features:**
+- Every major file contains extensive inline documentation
+- Code explains WHY decisions were made, not just WHAT the code does
+- Learning-focused explanations for React/TypeScript patterns
+- Game rule implementations linked to official Boop rules
+- Real-time multiplayer architecture explanations
+
+**⚡ Quick Start for LLMs:**
+1. Read `docs/project-structure.md` first for overall architecture
+2. Focus on `src/components/EnhancedMultiplayerBoop.tsx` for main game logic
+3. Check `src/types/game.ts` for data structure definitions
+4. Review `src/lib/instant.ts` for database configuration
+
+**🎯 Project Context:**
+This is a working multiplayer board game with:
+- Real-time synchronization via InstantDB
+- Complex animation system for piece movements
+- Complete rule implementation with win conditions
+- Comprehensive documentation for educational purposes
+
+Always reference the existing documentation before suggesting changes or improvements.
 
 # About InstantDB
 
